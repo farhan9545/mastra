@@ -88,26 +88,80 @@ function readPid(file: string): number | null {
 // apart from a stale leftover whose PID we reused.
 let lockHeld = false;
 
-/**
- * PID holding the maintenance lock, `UNKNOWN_OWNER` while its pid file is still
- * being written, or null. Stale locks are removed.
- */
-export function getMaintenanceLockOwner(): number | null {
-  const lockPath = getMaintenanceLockPath();
-  if (!fs.existsSync(lockPath)) return null;
+function getReclaimLockPath(): string {
+  return path.join(getLocksDir(), 'maintenance.lock.reclaim');
+}
+
+function inspectMaintenanceLock(lockPath: string): { owner: number | null; stale: boolean } {
+  if (!fs.existsSync(lockPath)) return { owner: null, stale: false };
   const pid = readPid(lockPath);
   if (pid === process.pid) {
     // We hold it (e.g. a concurrent prune in this process): a live owner.
-    if (lockHeld) return pid;
+    if (lockHeld) return { owner: pid, stale: false };
     // Otherwise it is a leftover from a dead process whose PID we reused.
   } else if (pid !== null && isProcessAlive(pid)) {
-    return pid;
+    return { owner: pid, stale: false };
   }
-  if (pid === null && !isMalformedPidFileStale(lockPath)) return UNKNOWN_OWNER;
-  try {
-    fs.unlinkSync(lockPath);
-  } catch {}
+  if (pid === null && !isMalformedPidFileStale(lockPath)) {
+    return { owner: UNKNOWN_OWNER, stale: false };
+  }
+  return { owner: null, stale: true };
+}
+
+function tryAcquireReclaimLock(): (() => void) | null {
+  const reclaimPath = getReclaimLockPath();
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      fs.writeFileSync(reclaimPath, String(process.pid), { flag: 'wx', mode: 0o644 });
+      return () => {
+        if (readPid(reclaimPath) === process.pid) {
+          try {
+            fs.unlinkSync(reclaimPath);
+          } catch {}
+        }
+      };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') return null;
+      const pid = readPid(reclaimPath);
+      if (pid !== null && pid !== process.pid && isProcessAlive(pid)) return null;
+      if (pid === null && !isMalformedPidFileStale(reclaimPath)) return null;
+      if (attempt > 0) return null;
+      try {
+        fs.unlinkSync(reclaimPath);
+      } catch {}
+    }
+  }
   return null;
+}
+
+/**
+ * PID holding the maintenance lock, `UNKNOWN_OWNER` while its pid file is still
+ * being written, or null. Stale locks are removed safely under a reclaim lock
+ * after re-verifying that the path has not been replaced by a live owner.
+ */
+export function getMaintenanceLockOwner(): number | null {
+  const lockPath = getMaintenanceLockPath();
+  const initial = inspectMaintenanceLock(lockPath);
+  if (!initial.stale) return initial.owner;
+
+  const releaseReclaim = tryAcquireReclaimLock();
+  if (!releaseReclaim) {
+    const current = inspectMaintenanceLock(lockPath);
+    return current.stale ? UNKNOWN_OWNER : current.owner;
+  }
+
+  try {
+    // Re-check liveness after acquiring the reclaim lock so we never unlink a
+    // successor's live lock that replaced the stale file before we entered.
+    const verified = inspectMaintenanceLock(lockPath);
+    if (!verified.stale) return verified.owner;
+    try {
+      fs.unlinkSync(lockPath);
+    } catch {}
+    return null;
+  } finally {
+    releaseReclaim();
+  }
 }
 
 /** PIDs of other live registered sessions. Stale registrations are removed. */

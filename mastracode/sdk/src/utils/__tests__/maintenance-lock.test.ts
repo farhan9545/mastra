@@ -258,3 +258,40 @@ describe('maintenance lock held by this process', () => {
     }
   });
 });
+
+describe('concurrent stale-lock reclamation', () => {
+  it('does not unlink a successor live lock installed before stale reclamation completes', async () => {
+    const dead = spawnLiveProcess();
+    await new Promise(resolve => {
+      dead.once('exit', resolve);
+      dead.kill();
+    });
+    const successor = spawnLiveProcess();
+    children.push(successor);
+
+    const lockPath = getMaintenanceLockPath();
+    fs.writeFileSync(lockPath, String(dead.pid));
+
+    // Simulate a contender that observed the dead PID and was descheduled just
+    // before reclaiming, while a successor replaced maintenance.lock with a live PID.
+    const origReadFileSync = fs.readFileSync;
+    let readCount = 0;
+    const readSpy = vi.spyOn(fs, 'readFileSync').mockImplementation((...args: Parameters<typeof fs.readFileSync>) => {
+      const out = origReadFileSync(...args);
+      if (args[0] === lockPath && readCount === 0) {
+        readCount++;
+        fs.writeFileSync(lockPath, String(successor.pid));
+      }
+      return out;
+    });
+
+    try {
+      const owner = getMaintenanceLockOwner();
+      expect(owner).toBe(successor.pid);
+      expect(fs.existsSync(lockPath)).toBe(true);
+      expect(fs.readFileSync(lockPath, 'utf-8')).toBe(String(successor.pid));
+    } finally {
+      readSpy.mockRestore();
+    }
+  });
+});
